@@ -1,445 +1,295 @@
+import os, json
+from pathlib import Path
+from datetime import datetime, timezone
+
 import streamlit as st
 import pandas as pd
 import joblib
 import plotly.express as px
-import os
-from supabase import create_client
-from streamlit_autorefresh import st_autorefresh
+import requests
 
-from sklearn.base import clone
-from sklearn.model_selection import StratifiedKFold, cross_val_predict
-from sklearn.metrics import (
-    accuracy_score, precision_score, recall_score, f1_score,
-    confusion_matrix, classification_report
-)
+try:
+    from streamlit_autorefresh import st_autorefresh
+except ImportError:
+    st_autorefresh = None
 
-# ---------------------------------------------------------
-# Page setup and files
-# ---------------------------------------------------------
-st.set_page_config(
-    page_title="Smart Motor Monitoring & AI Fault Detection",
-    page_icon="⚙️",
-    layout="wide"
-)
-
+st.set_page_config(page_title="Smart Motor Monitoring & AI Fault Detection", page_icon="⚙️", layout="wide")
 st.title("⚙️ Smart Motor Monitoring & AI Fault Detection")
-st.caption("Sensor monitoring, AI fault prediction and model evaluation")
+st.caption("Live ESP32 sensor monitoring, continuous Extra Trees fault prediction and model evaluation")
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_PATH = os.path.join(BASE_DIR, "updated_motor_sensor_readings_v4.csv")
-MODEL_PATH = os.path.join(BASE_DIR, "motor_fault_detection_extra_trees.pkl")
+BASE_DIR = Path(__file__).resolve().parent
+DATA_PATH = BASE_DIR / "updated_motor_sensor_readings_v4.csv"
+MODEL_PATH = BASE_DIR / "motor_fault_detection_extra_trees.pkl"
 ABNORMAL_THRESHOLD = 0.35
-TEMP_LIMIT = 35.0
-VIBRATION_LIMIT = 1.0
-CURRENT_LIMIT = 1.0
-
-@st.cache_resource
-def get_supabase():
-    url = os.getenv("SUPABASE_URL")
-    key = os.getenv("SUPABASE_KEY")
-    if not url or not key:
-        return None
-    return create_client(url, key)
-
-supabase = get_supabase()
-
-def get_live_readings(limit=500):
-    if supabase is None:
-        return pd.DataFrame()
-    try:
-        result = (supabase.table("motor_readings").select("*")
-                  .order("created_at", desc=True).limit(limit).execute())
-        rows = result.data or []
-        if not rows:
-            return pd.DataFrame()
-        live = pd.DataFrame(rows)
-        if "payload" in live.columns:
-            payload = pd.json_normalize(live["payload"])
-            live = pd.concat([live.drop(columns=["payload"]), payload], axis=1)
-        return live.sort_values("created_at")
-    except Exception as exc:
-        st.warning(f"Could not retrieve live readings: {exc}")
-        return pd.DataFrame()
-
-live_df = get_live_readings()
-
-# Features used by the trained Extra Trees pipeline (10 sensor features)
-FEATURES = [
-    "Ax_g", "Ay_g", "Az_g",
-    "Gx_deg_s", "Gy_deg_s", "Gz_deg_s",
-    "vibration_g", "temperature_C", "current_A", "RPM"
-]
-
-@st.cache_data
-def load_dataset(path):
-    return pd.read_csv(path)
+TEMP_LIMIT_C = 35.0
+VIBRATION_LIMIT_G = 1.0
+CURRENT_LIMIT_A = 1.0
+RPM_MINIMUM = 1.0
+MAX_POINTS = 60
+FEATURES = ["Ax_g", "Ay_g", "Az_g", "Gx_deg_s", "Gy_deg_s", "Gz_deg_s", "vibration_g", "temperature_C", "current_A", "RPM"]
+SENSOR_FIELDS = ["vibration_g", "temperature_C", "current_A", "RPM", "Ax_g", "Ay_g", "Az_g", "Gx_deg_s", "Gy_deg_s", "Gz_deg_s"]
 
 @st.cache_resource
 def load_model(path):
     return joblib.load(path)
 
-try:
-    df = load_dataset(DATA_PATH)
-    model = load_model(MODEL_PATH)
-except Exception as e:
-    st.error("Could not load the dataset or saved model.")
-    st.code(f"Dataset expected at: {DATA_PATH}\nModel expected at: {MODEL_PATH}")
-    st.exception(e)
-    st.stop()
+@st.cache_data
+def load_csv(path):
+    return pd.read_csv(path)
 
-missing_columns = [c for c in FEATURES + ["label"] if c not in df.columns]
-if missing_columns:
-    st.error(f"Required columns missing from CSV: {missing_columns}")
-    st.stop()
+@st.cache_data(ttl=1, show_spinner=False)
+def fetch_live_rows(url, key):
+    """Fetch recent Supabase records; each receiver insert stores ESP32 JSON in payload."""
+    endpoint = url.rstrip("/") + "/rest/v1/motor_readings"
+    headers = {"apikey": key, "Authorization": f"Bearer {key}", "Accept": "application/json"}
+    params = {"select": "created_at,payload", "order": "created_at.desc", "limit": "500"}
+    response = requests.get(endpoint, headers=headers, params=params, timeout=12)
+    response.raise_for_status()
+    records = response.json()
+    rows = []
+    for record in records:
+        payload = record.get("payload") or {}
+        if isinstance(payload, str):
+            try: payload = json.loads(payload)
+            except Exception: payload = {}
+        if not isinstance(payload, dict): payload = {}
+        row = dict(payload)
+        row["timestamp"] = row.get("timestamp") or record.get("created_at")
+        rows.append(row)
+    return rows
 
-# Live refresh (updates the dashboard every second while open)
-st_autorefresh(interval=1000, key="motor_live_refresh")
+def as_number(value):
+    try:
+        if value is None or value == "": return float("nan")
+        return float(value)
+    except (TypeError, ValueError):
+        return float("nan")
 
-# ---------------------------------------------------------
-# Sidebar navigation
-# ---------------------------------------------------------
-page = st.sidebar.radio(
-    "Dashboard Navigation",
-    [
-        "Overview",
-        "Sensor Monitoring",
-        "AI Fault Prediction",
-        "Dataset",
-        "AI Model Performance",
-        "AI Algorithm Comparison"
+def explain_sensor_indicators(values):
+    reasons = []
+    checks = [
+        ("temperature_C", TEMP_LIMIT_C, "Temperature above 35 °C"),
+        ("vibration_g", VIBRATION_LIMIT_G, "Vibration above 1.0 g"),
+        ("current_A", CURRENT_LIMIT_A, "Current above 1.0 A"),
     ]
-)
+    for field, limit, message in checks:
+        value = as_number(values.get(field))
+        if pd.notna(value) and value > limit:
+            reasons.append(f"{message} (measured {value:.3f}; limit {limit:g})")
+    rpm = as_number(values.get("RPM"))
+    if pd.notna(rpm) and rpm <= RPM_MINIMUM:
+        reasons.append(f"Motor speed is zero or near zero (RPM {rpm:.1f})")
+    return reasons
 
-# ---------------------------------------------------------
-# 1. Overview
-# ---------------------------------------------------------
+def predict_live(values, model):
+    missing = [f for f in FEATURES if pd.isna(as_number(values.get(f)))]
+    if missing:
+        return None, None, None, ["Live data is missing required model inputs: " + ", ".join(missing)]
+    sample = pd.DataFrame([{f: as_number(values.get(f)) for f in FEATURES}], columns=FEATURES)
+    probabilities = model.predict_proba(sample)[0]
+    class_probs = {int(c): float(p) for c, p in zip(model.classes_, probabilities)}
+    p_normal = class_probs.get(0, 0.0)
+    p_abnormal = class_probs.get(1, 0.0)
+    status = 1 if p_abnormal >= ABNORMAL_THRESHOLD else 0
+    reasons = explain_sensor_indicators(values) if status == 1 else []
+    if status == 1 and not reasons:
+        reasons = ["AI detected an abnormal sensor pattern; no configured individual sensor threshold was crossed. The model does not identify a physical cause."]
+    return status, p_normal, p_abnormal, reasons
+
+# Load the original historical dataset and the exact trained Extra Trees pipeline.
+try:
+    historical_df = load_csv(str(DATA_PATH))
+    model = load_model(str(MODEL_PATH))
+except Exception as exc:
+    st.error("Could not load the historical CSV or trained Extra Trees model. Check that both files are in the GitHub repository root.")
+    st.exception(exc)
+    st.stop()
+
+missing_cols = [c for c in FEATURES + ["label"] if c not in historical_df.columns]
+if missing_cols:
+    st.error(f"The historical CSV is missing required columns: {missing_cols}")
+    st.stop()
+
+# Credentials are stored in Streamlit Cloud Secrets, never in this source file.
+try:
+    SUPABASE_URL = st.secrets.get("SUPABASE_URL", os.getenv("SUPABASE_URL", ""))
+    SUPABASE_KEY = st.secrets.get("SUPABASE_KEY", os.getenv("SUPABASE_KEY", ""))
+except Exception:
+    SUPABASE_URL = os.getenv("SUPABASE_URL", "")
+    SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
+
+live_rows, live_error = [], None
+if SUPABASE_URL and SUPABASE_KEY:
+    try:
+        live_rows = fetch_live_rows(SUPABASE_URL, SUPABASE_KEY)
+    except Exception as exc:
+        live_error = str(exc)
+else:
+    live_error = "Supabase credentials are not configured in Streamlit Secrets."
+
+live_df = pd.DataFrame(live_rows)
+if not live_df.empty:
+    for col in FEATURES + SENSOR_FIELDS:
+        if col in live_df.columns:
+            live_df[col] = pd.to_numeric(live_df[col], errors="coerce")
+    if "timestamp" in live_df.columns:
+        live_df["timestamp"] = pd.to_datetime(live_df["timestamp"], errors="coerce", utc=True)
+    live_df = live_df.sort_values("timestamp", na_position="last").tail(MAX_POINTS).reset_index(drop=True)
+
+# Add current reading and prediction to the top of the app for quick visibility.
+latest = live_rows[0] if live_rows else None
+if latest:
+    latest_status, latest_normal_p, latest_abnormal_p, latest_reasons = predict_live(latest, model)
+    st.caption("Live receiver: connected · Refresh interval: 1 second · Graph window: latest 60 readings")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Latest Temperature", f"{as_number(latest.get('temperature_C')):.2f} °C" if pd.notna(as_number(latest.get('temperature_C'))) else "—")
+    c2.metric("Latest Current", f"{as_number(latest.get('current_A')):.3f} A" if pd.notna(as_number(latest.get('current_A'))) else "—")
+    c3.metric("Latest RPM", f"{as_number(latest.get('RPM')):.1f}" if pd.notna(as_number(latest.get('RPM'))) else "—")
+else:
+    latest_status = latest_normal_p = latest_abnormal_p = None
+    latest_reasons = []
+    st.warning("No live sensor readings have been received yet. Historical data remains available below.")
+    if live_error: st.caption(f"Live data connection detail: {live_error}")
+
+# Navigation
+page = st.sidebar.radio("Dashboard Navigation", ["Overview", "Sensor Monitoring", "AI Fault Prediction", "Dataset", "AI Model Performance", "AI Algorithm Comparison"])
+st.sidebar.caption("Live data refreshes every second while this page is open.")
+
+# Charts: chronological samples are plotted oldest-to-newest, so the newest sample is at the right edge;
+# as each new sample arrives, the window advances and older samples leave from the left.
+def plot_sensor(field, title):
+    if not live_df.empty and field in live_df.columns:
+        chart = live_df[["timestamp", field]].dropna().copy()
+        if not chart.empty:
+            fig = px.line(chart, x="timestamp", y=field, title=title, markers=False)
+            fig.update_xaxes(title="Time", autorange=True)
+            fig.update_layout(margin=dict(l=10, r=10, t=45, b=10), xaxis=dict(autorange=True))
+            st.plotly_chart(fig, use_container_width=True)
+            return
+    hist = historical_df[[field]].copy()
+    hist[field] = pd.to_numeric(hist[field], errors="coerce")
+    hist = hist.dropna().tail(MAX_POINTS).reset_index(drop=True)
+    hist["Reading"] = range(len(hist))
+    st.plotly_chart(px.line(hist, x="Reading", y=field, title=title), use_container_width=True)
+    st.caption("Showing historical CSV readings until live values for this sensor are available.")
+
 if page == "Overview":
     st.header("Motor Monitoring Overview")
+    total = len(historical_df) + len(live_df)
+    normal_count = int((pd.to_numeric(historical_df["label"], errors="coerce") == 0).sum())
+    abnormal_count = int((pd.to_numeric(historical_df["label"], errors="coerce") == 1).sum())
+    a, b, c = st.columns(3)
+    a.metric("Historical Readings", len(historical_df))
+    b.metric("Live Readings Available", len(live_df))
+    c.metric("Historical Abnormal Labels", abnormal_count)
+    sensor = st.selectbox("Select Sensor", SENSOR_FIELDS)
+    plot_sensor(sensor, f"Live {sensor} trend (latest readings at right)")
 
-    display_df = pd.concat([df, live_df], ignore_index=True, sort=False) if not live_df.empty else df
-    total = len(display_df)
-    labels = pd.to_numeric(display_df.get("label", pd.Series(dtype=float)), errors="coerce")
-    normal = int((labels == 0).sum())
-    abnormal = int((labels == 1).sum())
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Total Readings", total)
-    c2.metric("Normal Readings", normal)
-    c3.metric("Abnormal Readings", abnormal)
-
-    st.subheader("Motor Sensor Readings")
-    sensor_options = [
-        "vibration_g", "temperature_C", "current_A", "RPM",
-        "Ax_g", "Ay_g", "Az_g", "Gx_deg_s", "Gy_deg_s", "Gz_deg_s"
-    ]
-    sensor = st.selectbox("Select Sensor", sensor_options)
-    chart_df = display_df[[sensor]].dropna().tail(300).reset_index().rename(columns={"index": "Reading"})
-    st.plotly_chart(
-        px.line(chart_df, x="Reading", y=sensor, title=f"{sensor} Readings"),
-        use_container_width=True
-    )
-
-    if not live_df.empty:
-        st.success(f"Live receiver connected — showing {len(live_df)} recent saved readings. Auto-refresh: 1 second.")
-        st.dataframe(live_df.tail(10), use_container_width=True)
-    else:
-        st.info("No live readings received yet. Check the receiver URL and Supabase connection. Historical dataset remains available.")
-
-# ---------------------------------------------------------
-# 2. Sensor Monitoring
-# ---------------------------------------------------------
 elif page == "Sensor Monitoring":
-    st.header("Sensor Monitoring")
-
-    sensor_titles = [
-        ("vibration_g", "Vibration Monitoring"),
-        ("temperature_C", "Temperature Monitoring"),
-        ("current_A", "Current Monitoring"),
-        ("RPM", "RPM Monitoring")
-    ]
-
-    display_df = pd.concat([df, live_df], ignore_index=True, sort=False) if not live_df.empty else df
-    for col, title in sensor_titles:
+    st.header("Live Sensor Monitoring")
+    st.info("Each new sample is added at the right edge. The visible 60-reading window advances continuously, moving older samples off the left edge.")
+    for field, title in [("vibration_g", "Vibration Monitoring"), ("temperature_C", "Temperature Monitoring"), ("current_A", "Current Monitoring"), ("RPM", "RPM Monitoring")]:
         st.subheader(title)
-        plot_df = display_df[[col]].dropna().tail(300).reset_index().rename(columns={"index": "Reading"})
-        st.plotly_chart(
-            px.line(plot_df, x="Reading", y=col, title=title),
-            use_container_width=True
-        )
+        plot_sensor(field, title)
+    with st.expander("Show all six MPU6050 axis graphs"):
+        for field in ["Ax_g", "Ay_g", "Az_g", "Gx_deg_s", "Gy_deg_s", "Gz_deg_s"]:
+            st.subheader(field)
+            plot_sensor(field, field)
 
-# ---------------------------------------------------------
-# 3. AI Fault Prediction
-# ---------------------------------------------------------
 elif page == "AI Fault Prediction":
-    st.header("AI Motor Fault Prediction")
-    st.write("Enter the 10 sensor readings, then select Predict Motor Condition.")
-    st.info("Prediction model: Extra Trees. Missing temperature values are handled by the model pipeline.")
-
-    defaults = {}
-    for feature in FEATURES:
-        series = pd.to_numeric(df[feature], errors="coerce").dropna()
-        defaults[feature] = float(series.median()) if not series.empty else 0.0
-
-    input_values = {}
-    left, right = st.columns(2)
-    for i, feature in enumerate(FEATURES):
-        target = left if i % 2 == 0 else right
-        input_values[feature] = target.number_input(
-            feature,
-            value=defaults[feature],
-            format="%.4f",
-            key=f"prediction_{feature}"
-        )
-
-    if st.button("Predict Motor Condition", type="primary"):
-        input_df = pd.DataFrame([input_values], columns=FEATURES)
-        try:
-            probabilities = model.predict_proba(input_df)[0]
-            class_to_prob = {int(cls): float(prob) for cls, prob in zip(model.classes_, probabilities)}
-            abnormal_probability = class_to_prob.get(1, 0.0)
-            normal_probability = class_to_prob.get(0, 0.0)
-            is_abnormal = abnormal_probability >= ABNORMAL_THRESHOLD
-            if is_abnormal:
-                st.error("Prediction: ABNORMAL MOTOR CONDITION")
+    st.header("Continuous AI Motor Fault Prediction")
+    st.caption(f"Model: trained Extra Trees pipeline · Abnormal probability threshold: {ABNORMAL_THRESHOLD:.0%} · Inputs: the exact 10 trained features")
+    if latest is None:
+        st.error("AI prediction is waiting for the first live ESP32 reading. Check the receiver and Supabase connection.")
+    elif latest_status is None:
+        st.error("AI prediction cannot run because one or more required sensor values are missing.")
+        st.write(latest_reasons[0])
+        st.write({f: latest.get(f) for f in FEATURES})
+    else:
+        status_col, reason_col = st.columns([1, 2])
+        with status_col:
+            if latest_status == 0:
+                st.success("NORMAL MOTOR CONDITION")
+                st.markdown("### Fault: None")
             else:
-                st.success("Prediction: NORMAL MOTOR CONDITION")
-            st.write(f"Normal probability: {normal_probability:.1%}")
-            st.write(f"Abnormal probability: {abnormal_probability:.1%}")
-            st.caption("Abnormal decision threshold: 35%")
-            reasons = []
-            if input_values["temperature_C"] > TEMP_LIMIT:
-                reasons.append(f"Temperature is above {TEMP_LIMIT:.0f} °C.")
-            if input_values["vibration_g"] > VIBRATION_LIMIT:
-                reasons.append(f"Vibration is above {VIBRATION_LIMIT:.1f} g.")
-            if input_values["current_A"] > CURRENT_LIMIT:
-                reasons.append(f"Current is above {CURRENT_LIMIT:.1f} A.")
-            if input_values["RPM"] <= 0:
-                reasons.append("RPM is zero or motor rotation is not detected.")
-            if is_abnormal:
-                st.subheader("Possible abnormal-condition indicators")
-                if reasons:
-                    for reason in reasons:
-                        st.write("• " + reason)
-                else:
-                    st.write("The AI model detected an abnormal pattern across the sensor inputs. No individual threshold was exceeded.")
-            else:
-                st.info("No configured sensor-rule indicators were detected.")
-        except Exception as e:
-            st.error(f"Prediction failed: {e}")
+                st.error("ABNORMAL MOTOR CONDITION")
+                st.markdown("### Fault: Possible abnormal condition")
+        with reason_col:
+            st.metric("Normal Probability", f"{latest_normal_p:.1%}")
+            st.metric("Abnormal Probability", f"{latest_abnormal_p:.1%}")
+            st.progress(max(0.0, min(1.0, latest_abnormal_p)))
+        if latest_status == 1:
+            st.subheader("Fault reason / sensor indicators")
+            for reason in latest_reasons:
+                st.warning(reason)
+        else:
+            st.info("Fault: None. The latest live reading is below the selected AI abnormal-probability threshold.")
+        st.caption("Updated from the newest Supabase reading. Reasons are threshold-based indicators, not proof of the physical root cause.")
+    st.subheader("Latest live sensor inputs")
+    if latest:
+        st.dataframe(pd.DataFrame([{"Sensor": k, "Latest value": latest.get(k)} for k in FEATURES]), hide_index=True, use_container_width=True)
+    st.warning("Experimental AI model: use the dashboard as a monitoring aid, not as the only protection or safety control for the motor.")
 
-    st.warning(
-        "This is an experimental model trained on a small dataset. "
-        "Do not use its prediction as the only safety mechanism for a real motor."
-    )
-
-# ---------------------------------------------------------
-# 4. Dataset
-# ---------------------------------------------------------
 elif page == "Dataset":
     st.header("Motor Sensor Dataset")
-    st.write(f"Dataset shape: {df.shape}")
-    combined_df = pd.concat([df, live_df], ignore_index=True, sort=False) if not live_df.empty else df
-    st.dataframe(combined_df, use_container_width=True)
+    st.write(f"Historical dataset shape: {historical_df.shape}")
+    st.dataframe(historical_df, use_container_width=True)
+    st.download_button("Download Historical Dataset CSV", historical_df.to_csv(index=False).encode("utf-8"), "motor_sensor_dataset.csv", "text/csv")
+    if not live_df.empty:
+        st.subheader("Latest live readings")
+        st.dataframe(live_df, use_container_width=True)
+        st.download_button("Download Live Readings CSV", live_df.to_csv(index=False).encode("utf-8"), "live_motor_readings.csv", "text/csv")
 
-    csv_data = combined_df.to_csv(index=False).encode("utf-8")
-    st.download_button(
-        "Download Dataset CSV",
-        data=csv_data,
-        file_name="motor_sensor_dataset.csv",
-        mime="text/csv"
-    )
-
-# ---------------------------------------------------------
-# 5. AI Model Performance (current saved model)
-# ---------------------------------------------------------
 elif page == "AI Model Performance":
     st.header("AI Model Performance")
-    st.caption("5-fold stratified cross-validation of the deployed Extra Trees pipeline on labelled records")
-
-    valid_df = df[FEATURES + ["label"]].copy()
-    for col in FEATURES:
-        valid_df[col] = pd.to_numeric(valid_df[col], errors="coerce")
-    valid_df = valid_df.dropna(subset=["label"])
-
-    X = valid_df[FEATURES]
-    y = valid_df["label"].astype(int)
-
+    st.caption("5-fold stratified cross-validation on labelled historical records")
+    valid = historical_df[FEATURES + ["label"]].copy()
+    for col in FEATURES: valid[col] = pd.to_numeric(valid[col], errors="coerce")
+    valid["label"] = pd.to_numeric(valid["label"], errors="coerce")
+    valid = valid.dropna(subset=["label"])
+    y = valid["label"].astype(int)
     if y.nunique() < 2 or y.value_counts().min() < 5:
         st.error("Not enough examples in each class for 5-fold stratified cross-validation.")
     else:
-        @st.cache_data
-        def calculate_current_model_metrics(_model, X_data, y_data):
+        from sklearn.base import clone
+        from sklearn.model_selection import StratifiedKFold, cross_val_predict
+        from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, classification_report
+        @st.cache_data(show_spinner="Evaluating model...")
+        def evaluate(_model, X, y_values):
             cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-            predictions = cross_val_predict(clone(_model), X_data, y_data, cv=cv)
-            return (
-                accuracy_score(y_data, predictions),
-                precision_score(y_data, predictions, zero_division=0),
-                recall_score(y_data, predictions, zero_division=0),
-                f1_score(y_data, predictions, zero_division=0),
-                confusion_matrix(y_data, predictions, labels=[0, 1]),
-                classification_report(
-                    y_data, predictions, labels=[0, 1],
-                    target_names=["Normal", "Abnormal"],
-                    output_dict=True, zero_division=0
-                )
-            )
-
+            pred = cross_val_predict(clone(_model), X, y_values, cv=cv)
+            return accuracy_score(y_values, pred), precision_score(y_values, pred, zero_division=0), recall_score(y_values, pred, zero_division=0), f1_score(y_values, pred, zero_division=0), confusion_matrix(y_values, pred, labels=[0, 1]), classification_report(y_values, pred, labels=[0, 1], target_names=["Normal", "Abnormal"], output_dict=True, zero_division=0)
         try:
-            accuracy, precision, recall, f1, cm, report = calculate_current_model_metrics(
-                model, X, y
-            )
-            a, p, r, f = st.columns(4)
-            a.metric("Accuracy", f"{accuracy:.2%}")
-            p.metric("Precision", f"{precision:.2%}")
-            r.metric("Recall", f"{recall:.2%}")
-            f.metric("F1 Score", f"{f1:.2%}")
-
+            acc, prec, rec, f1, cm, report = evaluate(model, valid[FEATURES], y)
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Accuracy", f"{acc:.2%}"); m2.metric("Precision", f"{prec:.2%}"); m3.metric("Recall", f"{rec:.2%}"); m4.metric("F1 Score", f"{f1:.2%}")
             st.subheader("Confusion Matrix")
-            cm_df = pd.DataFrame(
-                cm,
-                index=["Actual Normal", "Actual Abnormal"],
-                columns=["Predicted Normal", "Predicted Abnormal"]
-            )
-            st.plotly_chart(
-                px.imshow(
-                    cm_df, text_auto=True, aspect="auto",
-                    title="5-Fold Cross-Validated Confusion Matrix",
-                    labels=dict(x="Predicted Class", y="Actual Class", color="Records")
-                ),
-                use_container_width=True
-            )
-
+            st.plotly_chart(px.imshow(pd.DataFrame(cm, index=["Actual Normal", "Actual Abnormal"], columns=["Predicted Normal", "Predicted Abnormal"]), text_auto=True, aspect="auto"), use_container_width=True)
             st.subheader("Classification Report")
-            report_df = pd.DataFrame(report).T
-            st.dataframe(report_df.round(3), use_container_width=True)
-
+            st.dataframe(pd.DataFrame(report).T.round(3), use_container_width=True)
             classifier = model.named_steps.get("classifier") if hasattr(model, "named_steps") else model
             if hasattr(classifier, "feature_importances_"):
-                st.subheader("Extra Trees Feature Importance")
-                importance_df = pd.DataFrame({
-                    "Feature": FEATURES,
-                    "Importance": classifier.feature_importances_
-                }).sort_values("Importance", ascending=True)
-                st.plotly_chart(
-                    px.bar(
-                        importance_df, x="Importance", y="Feature",
-                        orientation="h", title="Extra Trees Feature Importance"
-                    ),
-                    use_container_width=True
-                )
+                imp = pd.DataFrame({"Feature": FEATURES, "Importance": classifier.feature_importances_}).sort_values("Importance", ascending=True)
+                st.plotly_chart(px.bar(imp, x="Importance", y="Feature", orientation="h", title="Extra Trees Feature Importance"), use_container_width=True)
+        except Exception as exc:
+            st.error(f"Model evaluation failed: {exc}")
 
-            st.caption(
-                f"Evaluation used {len(valid_df)} labelled rows. "
-                "Missing sensor values are imputed inside each cross-validation fold."
-            )
-        except Exception as e:
-            st.error(f"Could not calculate model performance: {e}")
-
-# ---------------------------------------------------------
-# 6. AI Algorithm Comparison
-# ---------------------------------------------------------
 elif page == "AI Algorithm Comparison":
     st.header("AI Algorithm Comparison")
-    st.write(
-        "Comparison of the cross-validation results calculated for the motor fault dataset."
-    )
-
     comparison = pd.DataFrame([
-        {
-            "Algorithm": "Extra Trees",
-            "Accuracy (%)": 65.24,
-            "Precision (%)": 68.95,
-            "Recall (%)": 74.70,
-            "F1 Score (%)": 71.42,
-            "Balanced Accuracy (%)": 63.32
-        },
-        {
-            "Algorithm": "Random Forest",
-            "Accuracy (%)": 65.43,
-            "Precision (%)": 69.53,
-            "Recall (%)": 74.85,
-            "F1 Score (%)": 71.33,
-            "Balanced Accuracy (%)": 63.81
-        },
-        {
-            "Algorithm": "SVM",
-            "Accuracy (%)": 69.24,
-            "Precision (%)": 86.06,
-            "Recall (%)": 56.36,
-            "F1 Score (%)": 67.06,
-            "Balanced Accuracy (%)": 72.21
-        },
-        {
-            "Algorithm": "KNN",
-            "Accuracy (%)": 63.33,
-            "Precision (%)": 70.74,
-            "Recall (%)": 61.36,
-            "F1 Score (%)": 64.69,
-            "Balanced Accuracy (%)": 63.88
-        },
-        {
-            "Algorithm": "Logistic Regression",
-            "Accuracy (%)": 64.33,
-            "Precision (%)": 77.06,
-            "Recall (%)": 54.70,
-            "F1 Score (%)": 62.52,
-            "Balanced Accuracy (%)": 66.52
-        }
+        {"Algorithm":"Extra Trees", "Accuracy (%)":65.24, "Precision (%)":68.95, "Recall (%)":74.70, "F1 Score (%)":71.42, "Balanced Accuracy (%)":63.32},
+        {"Algorithm":"Random Forest", "Accuracy (%)":65.43, "Precision (%)":69.53, "Recall (%)":74.85, "F1 Score (%)":71.33, "Balanced Accuracy (%)":63.81},
+        {"Algorithm":"SVM", "Accuracy (%)":69.24, "Precision (%)":86.06, "Recall (%)":56.36, "F1 Score (%)":67.06, "Balanced Accuracy (%)":72.21},
+        {"Algorithm":"KNN", "Accuracy (%)":63.33, "Precision (%)":70.74, "Recall (%)":61.36, "F1 Score (%)":64.69, "Balanced Accuracy (%)":63.88},
+        {"Algorithm":"Logistic Regression", "Accuracy (%)":64.33, "Precision (%)":77.06, "Recall (%)":54.70, "F1 Score (%)":62.52, "Balanced Accuracy (%)":66.52},
     ])
+    st.dataframe(comparison.sort_values("F1 Score (%)", ascending=False), use_container_width=True, hide_index=True)
+    st.plotly_chart(px.bar(comparison.sort_values("F1 Score (%)"), x="F1 Score (%)", y="Algorithm", orientation="h", title="Algorithm F1 Score Comparison"), use_container_width=True)
+    st.plotly_chart(px.bar(comparison.melt(id_vars="Algorithm", value_vars=["Accuracy (%)", "Balanced Accuracy (%)"], var_name="Metric", value_name="Score (%)"), x="Algorithm", y="Score (%)", color="Metric", barmode="group"), use_container_width=True)
+    st.info("These are the earlier benchmark results. The deployed Extra Trees model's current cross-validation results are shown on the AI Model Performance page.")
 
-    st.subheader("Performance Results")
-    st.dataframe(
-        comparison.sort_values("F1 Score (%)", ascending=False).reset_index(drop=True),
-        use_container_width=True,
-        hide_index=True
-    )
-
-    st.subheader("Algorithm F1 Score Comparison")
-    f1_chart = comparison.sort_values("F1 Score (%)", ascending=True)
-    st.plotly_chart(
-        px.bar(
-            f1_chart, x="F1 Score (%)", y="Algorithm",
-            orientation="h", text="F1 Score (%)",
-            title="F1 Score of Actual Machine-Learning Algorithms"
-        ),
-        use_container_width=True
-    )
-
-    st.subheader("Accuracy and Balanced Accuracy")
-    score_long = comparison.melt(
-        id_vars="Algorithm",
-        value_vars=["Accuracy (%)", "Balanced Accuracy (%)"],
-        var_name="Metric",
-        value_name="Score (%)"
-    )
-    st.plotly_chart(
-        px.bar(
-            score_long, x="Algorithm", y="Score (%)", color="Metric",
-            barmode="group", title="Accuracy vs Balanced Accuracy"
-        ),
-        use_container_width=True
-    )
-
-    st.success(
-        "Earlier algorithm benchmark: Extra Trees recorded the highest F1 score (71.42%). "
-        "The newly trained deployed Extra Trees model is evaluated separately on the AI Model Performance page."
-    )
-    st.write(
-        "**Earlier benchmark interpretation:** Extra Trees had the highest F1 score (71.42%) "
-        "and 74.70% recall. Random Forest was very close, with 74.85% recall. "
-        "SVM had the highest accuracy (69.24%) and balanced accuracy (72.21%). "
-        "These are earlier benchmark results, not the latest deployed-model evaluation."
-    )
-
-    st.warning(
-        "Dummy Baseline is intentionally excluded from the model ranking because "
-        "it is a reference baseline, not a useful fault-learning model. Its 100% "
-        "recall with 58.43% accuracy indicates that it predicts the majority class "
-        "rather than learning sensor-based fault patterns."
-    )
-
-    st.info(
-        "The AI Fault Prediction page now uses the newly trained Extra Trees pipeline "
-        f"loaded from `{MODEL_PATH}`. The earlier algorithm benchmark above is retained "
-        "as a separate comparison; the deployed model results appear on AI Model Performance."
-    )
+# Streamlit rerun refreshes the newest Supabase sample and recalculates the AI decision.
+if st_autorefresh is not None:
+    st_autorefresh(interval=1000, key="motor_live_refresh")
+else:
+    st.warning("Install streamlit-autorefresh in requirements.txt to enable automatic one-second refresh.")
