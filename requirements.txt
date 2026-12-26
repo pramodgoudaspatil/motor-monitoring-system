@@ -1,0 +1,10 @@
+streamlit
+streamlit-autorefresh
+flask
+gunicorn
+supabase
+pandas
+plotly
+scikit-learn
+joblib
+numpy
